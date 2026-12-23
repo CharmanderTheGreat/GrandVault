@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show SystemNavigator;
 import 'package:provider/provider.dart';
 import '../../core/utils/app_launcher.dart';
 import '../../core/utils/clipboard_cooldown_service.dart';
@@ -7,6 +8,7 @@ import '../../core/database/vault_sync_service.dart';
 import '../../core/database/sync_queue_service.dart';
 import '../../core/session/vault_session.dart';
 import '../../core/theme/theme_controller.dart';
+import '../../features/auth/vault_access_service.dart';
 import '../../main.dart' show VaultColors;
 import 'add_edit_entry_screen.dart';
 import 'settings_screen.dart';
@@ -19,7 +21,8 @@ class VaultListScreen extends StatefulWidget {
   State<VaultListScreen> createState() => _VaultListScreenState();
 }
 
-class _VaultListScreenState extends State<VaultListScreen> {
+class _VaultListScreenState extends State<VaultListScreen>
+    with WidgetsBindingObserver {
   List<VaultEntry> _entries = [];
   List<VaultEntry> _filtered = [];
   bool _loading = true;
@@ -28,11 +31,73 @@ class _VaultListScreenState extends State<VaultListScreen> {
   bool _selectionMode = false;
   final Set<String> _selectedIds = {};
 
+  DateTime? _pausedAt;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadEntries();
     _searchController.addListener(_applyFilter);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  /// Re-locks the vault (and so re-prompts face / fingerprint / PIN) when
+  /// the app comes back from the background after the auto-lock timeout.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _pausedAt = DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      final pausedAt = _pausedAt;
+      _pausedAt = null;
+      if (pausedAt != null &&
+          DateTime.now().difference(pausedAt) > VaultSession.autoLockAfter) {
+        _lockIfDeviceAuth();
+      }
+    }
+  }
+
+  Future<void> _lockIfDeviceAuth() async {
+    final requiresAuth = await VaultAccessService.requiresDeviceAuth();
+    if (!requiresAuth || !mounted) return;
+    _lockVault();
+  }
+
+  Future<bool> _confirmExit() async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Exit Vault?'),
+        content: const Text('Do you want to close the app?'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Stay')),
+          TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Exit')),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
+  Future<void> _handleBack() async {
+    if (_selectionMode) {
+      _exitSelectionMode();
+      return;
+    }
+    final shouldExit = await _confirmExit();
+    if (shouldExit) {
+      await SystemNavigator.pop();
+    }
   }
 
   void _applyFilter() {
@@ -221,150 +286,159 @@ class _VaultListScreenState extends State<VaultListScreen> {
     final colors = Theme.of(context).extension<VaultColors>()!;
     final themeController = context.watch<ThemeController>();
 
-    return Scaffold(
-      appBar: _selectionMode
-          ? AppBar(
-              leading: IconButton(
-                icon: const Icon(Icons.close),
-                onPressed: _exitSelectionMode,
-              ),
-              title: Text('${_selectedIds.length} selected'),
-              actions: [
-                IconButton(
-                  icon: const Icon(Icons.select_all),
-                  tooltip: 'Select all',
-                  onPressed: _selectAll,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handleBack();
+      },
+      child: Scaffold(
+        appBar: _selectionMode
+            ? AppBar(
+                leading: IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: _exitSelectionMode,
                 ),
-                IconButton(
-                  icon: Icon(Icons.delete_outline, color: colors.danger),
-                  tooltip: 'Delete selected',
-                  onPressed: _selectedIds.isEmpty ? null : _deleteSelected,
-                ),
-              ],
-            )
-          : AppBar(
-              title: const Text('My Vault'),
-              actions: [
-                IconButton(
-                  icon: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 300),
-                    transitionBuilder: (child, animation) => RotationTransition(
-                      turns: animation,
-                      child: ScaleTransition(scale: animation, child: child),
-                    ),
-                    child: Icon(
-                      themeController.mode == ThemeMode.dark
-                          ? Icons.dark_mode_outlined
-                          : Icons.light_mode_outlined,
-                      key: ValueKey(themeController.mode),
-                    ),
+                title: Text('${_selectedIds.length} selected'),
+                actions: [
+                  IconButton(
+                    icon: const Icon(Icons.select_all),
+                    tooltip: 'Select all',
+                    onPressed: _selectAll,
                   ),
-                  tooltip: 'Toggle dark / light mode',
-                  onPressed: themeController.toggle,
-                ),
-                IconButton(
-                  icon: const Icon(Icons.settings_outlined),
-                  tooltip: 'Settings',
-                  onPressed: _openSettings,
-                ),
-                IconButton(
-                  icon: const Icon(Icons.lock_outline),
-                  tooltip: 'Lock vault',
-                  onPressed: _lockVault,
-                ),
-                const SizedBox(width: 8),
-              ],
-            ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: _syncAndReload,
-              child: Column(
-                children: [
-                  if (!_selectionMode)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                      child: TextField(
-                        controller: _searchController,
-                        decoration: InputDecoration(
-                          hintText: 'Search accounts...',
-                          prefixIcon: Icon(Icons.search,
-                              color: colors.textSecondary, size: 20),
-                          isDense: true,
+                  IconButton(
+                    icon: Icon(Icons.delete_outline, color: colors.danger),
+                    tooltip: 'Delete selected',
+                    onPressed: _selectedIds.isEmpty ? null : _deleteSelected,
+                  ),
+                ],
+              )
+            : AppBar(
+                title: const Text('My Vault'),
+                actions: [
+                  IconButton(
+                    icon: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 300),
+                      transitionBuilder: (child, animation) =>
+                          RotationTransition(
+                        turns: animation,
+                        child: ScaleTransition(scale: animation, child: child),
+                      ),
+                      child: Icon(
+                        themeController.mode == ThemeMode.dark
+                            ? Icons.dark_mode_outlined
+                            : Icons.light_mode_outlined,
+                        key: ValueKey(themeController.mode),
+                      ),
+                    ),
+                    tooltip: 'Toggle dark / light mode',
+                    onPressed: themeController.toggle,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.settings_outlined),
+                    tooltip: 'Settings',
+                    onPressed: _openSettings,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.lock_outline),
+                    tooltip: 'Lock vault',
+                    onPressed: _lockVault,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : RefreshIndicator(
+                onRefresh: _syncAndReload,
+                child: Column(
+                  children: [
+                    if (!_selectionMode)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                        child: TextField(
+                          controller: _searchController,
+                          decoration: InputDecoration(
+                            hintText: 'Search accounts...',
+                            prefixIcon: Icon(Icons.search,
+                                color: colors.textSecondary, size: 20),
+                            isDense: true,
+                          ),
                         ),
                       ),
-                    ),
-                  if (_dueForRotationCount > 0 && !_selectionMode)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: _RotationBanner(count: _dueForRotationCount),
-                    ),
-                  if (_selectionMode)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                      child: Row(
-                        children: [
-                          Icon(Icons.info_outline,
-                              size: 16, color: colors.textSecondary),
-                          const SizedBox(width: 6),
-                          Text(
-                            'Tap accounts to select more',
-                            style: TextStyle(
-                                fontSize: 12, color: colors.textSecondary),
-                          ),
-                        ],
+                    if (_dueForRotationCount > 0 && !_selectionMode)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: _RotationBanner(count: _dueForRotationCount),
                       ),
-                    ),
-                  Expanded(
-                    child: _filtered.isEmpty
-                        ? _EmptyState(
-                            hasSearch: _searchController.text.isNotEmpty)
-                        : LayoutBuilder(
-                            builder: (context, constraints) {
-                              final wide = constraints.maxWidth > 700;
-                              if (wide) {
-                                return GridView.builder(
+                    if (_selectionMode)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                        child: Row(
+                          children: [
+                            Icon(Icons.info_outline,
+                                size: 16, color: colors.textSecondary),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Tap accounts to select more',
+                              style: TextStyle(
+                                  fontSize: 12, color: colors.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      child: _filtered.isEmpty
+                          ? _EmptyState(
+                              hasSearch: _searchController.text.isNotEmpty)
+                          : LayoutBuilder(
+                              builder: (context, constraints) {
+                                final wide = constraints.maxWidth > 700;
+                                if (wide) {
+                                  return GridView.builder(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        16, 8, 16, 90),
+                                    gridDelegate:
+                                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                                      maxCrossAxisExtent: 480,
+                                      mainAxisExtent: 76,
+                                      crossAxisSpacing: 12,
+                                      mainAxisSpacing: 12,
+                                    ),
+                                    itemCount: _filtered.length,
+                                    itemBuilder: (context, index) =>
+                                        _buildCard(_filtered[index]),
+                                  );
+                                }
+                                return ListView.separated(
                                   padding:
                                       const EdgeInsets.fromLTRB(16, 8, 16, 90),
-                                  gridDelegate:
-                                      const SliverGridDelegateWithMaxCrossAxisExtent(
-                                    maxCrossAxisExtent: 480,
-                                    mainAxisExtent: 76,
-                                    crossAxisSpacing: 12,
-                                    mainAxisSpacing: 12,
-                                  ),
                                   itemCount: _filtered.length,
+                                  separatorBuilder: (_, __) =>
+                                      const SizedBox(height: 8),
                                   itemBuilder: (context, index) =>
                                       _buildCard(_filtered[index]),
                                 );
-                              }
-                              return ListView.separated(
-                                padding:
-                                    const EdgeInsets.fromLTRB(16, 8, 16, 90),
-                                itemCount: _filtered.length,
-                                separatorBuilder: (_, __) =>
-                                    const SizedBox(height: 8),
-                                itemBuilder: (context, index) =>
-                                    _buildCard(_filtered[index]),
-                              );
-                            },
-                          ),
-                  ),
-                ],
+                              },
+                            ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-      floatingActionButton: _selectionMode
-          ? null
-          : FloatingActionButton.extended(
-              onPressed: () async {
-                await Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const AddEditEntryScreen()),
-                );
-                _loadEntries();
-              },
-              icon: const Icon(Icons.add),
-              label: const Text('Add Account'),
-            ),
+        floatingActionButton: _selectionMode
+            ? null
+            : FloatingActionButton.extended(
+                onPressed: () async {
+                  await Navigator.of(context).push(
+                    MaterialPageRoute(
+                        builder: (_) => const AddEditEntryScreen()),
+                  );
+                  _loadEntries();
+                },
+                icon: const Icon(Icons.add),
+                label: const Text('Add Account'),
+              ),
+      ),
     );
   }
 
