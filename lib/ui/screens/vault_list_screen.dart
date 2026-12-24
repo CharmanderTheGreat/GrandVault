@@ -3,6 +3,7 @@ import 'package:flutter/services.dart' show SystemNavigator;
 import 'package:provider/provider.dart';
 import '../../core/utils/app_launcher.dart';
 import '../../core/utils/clipboard_cooldown_service.dart';
+import '../../core/utils/password_age_notifier.dart';
 import '../../core/models/vault_entry.dart';
 import '../../core/database/vault_sync_service.dart';
 import '../../core/database/sync_queue_service.dart';
@@ -125,6 +126,7 @@ class _VaultListScreenState extends State<VaultListScreen>
       _filtered = entries;
       _loading = false;
     });
+    PasswordAgeNotifier.sync(entries);
   }
 
   Future<void> _syncAndReload() async {
