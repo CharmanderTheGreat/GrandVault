@@ -65,6 +65,7 @@
     # wrapper above can't pass the serverClientId that newer google_sign_in
     # versions require there
     google_sign_in: any
+    timezone: ^0.11.2
 
   dev_dependencies:
     flutter_test:
